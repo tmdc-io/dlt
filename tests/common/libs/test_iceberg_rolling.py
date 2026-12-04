@@ -7,8 +7,11 @@ from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.types import LongType, NestedField, StringType
+import pytest
+from pyiceberg.exceptions import CommitFailedException
 
 from dlt.common.libs.pyiceberg import merge_iceberg_table, write_iceberg_table
+from dlt.common.libs.pyiceberg import _composite_scan_filter
 
 
 def test_compressed_target_across_batches(tmp_path: Path) -> None:
@@ -55,3 +58,80 @@ def test_compressed_target_across_batches(tmp_path: Path) -> None:
         result = table.scan().to_arrow().to_pylist()
         assert len(result) == 14
         assert {row["payload"] for row in result if row["id"] in (2, 20)} == {"update", "insert"}
+
+
+def test_composite_scan_filter_rejects_nan() -> None:
+    data = pa.table({"key": [1.0, float("nan")], "line": [1, 1]})
+
+    with pytest.raises(ValueError, match="Cannot create expression literal from NaN"):
+        _composite_scan_filter(data, ["key", "line"])
+
+
+@pytest.mark.parametrize("key_count,sized", [(4, False), (5, True)])
+def test_large_composite_merge(tmp_path: Path, key_count: int, sized: bool) -> None:
+    catalog = load_catalog(
+        "local", type="sql", uri="sqlite:///:memory:", warehouse=tmp_path.as_uri()
+    )
+    catalog.create_namespace("ns")
+    keys = [f"key_{i}" for i in range(key_count)]
+    incoming = pa.table({name: range(i, i + 105_000) for i, name in enumerate(keys)})
+    incoming = incoming.append_column("payload", pa.array([1] * len(incoming)))
+    matched = incoming.slice(0, 500).set_column(key_count, "payload", pa.array([0] * 500))
+    unrelated = matched.set_column(0, keys[0], pa.array(range(1, 501)))
+    existing = pa.concat_tables([matched, unrelated, unrelated.slice(0, 1)])
+    properties = {"write.target-file-size-bytes": "262144"} if sized else {}
+    table = catalog.create_table(("ns", "items"), schema=existing.schema, properties=properties)
+    table.append(existing)
+    schema = {
+        "x-merge-strategy": "upsert",
+        "columns": {
+            key: {"name": key, "data_type": "bigint", "primary_key": True} for key in keys
+        },
+    }
+    sort_keys = [(key, "ascending") for key in keys]
+    expected = pa.concat_tables([incoming, unrelated, unrelated.slice(0, 1)]).sort_by(sort_keys)
+
+    for _ in range(2):
+        merge_iceberg_table(table, incoming.to_reader(), schema, "items")
+        assert table.scan().to_arrow().sort_by(sort_keys).equals(expected)
+
+
+@pytest.mark.parametrize("sized", [False, True])
+def test_composite_merge_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sized: bool
+) -> None:
+    catalog = load_catalog(
+        "local", type="sql", uri="sqlite:///:memory:", warehouse=tmp_path.as_uri()
+    )
+    catalog.create_namespace("ns")
+    existing = pa.table({"document": [1, 2], "line": [1, 2], "payload": [0, 0]})
+    properties = {"write.target-file-size-bytes": "262144"} if sized else {}
+    table = catalog.create_table(("ns", "items"), schema=existing.schema, properties=properties)
+    table.append(existing)
+    concurrent_table = catalog.load_table(("ns", "items"))
+    concurrent_rows = pa.table({"document": [1], "line": [2], "payload": [5]})
+    scan = table.scan
+    scan_count = 0
+
+    def scan_with_concurrent_append(**kwargs):
+        nonlocal scan_count
+        result = scan(**kwargs)
+        scan_count += 1
+        if scan_count == 2:
+            concurrent_table.append(concurrent_rows)
+        return result
+
+    monkeypatch.setattr(table, "scan", scan_with_concurrent_append)
+    schema = {
+        "x-merge-strategy": "upsert",
+        "columns": {
+            key: {"name": key, "data_type": "bigint", "primary_key": True}
+            for key in ("document", "line")
+        },
+    }
+    incoming = existing.set_column(2, "payload", pa.array([1, 1]))
+    with pytest.raises(CommitFailedException):
+        merge_iceberg_table(table, incoming.to_reader(), schema, "items")
+    sort_keys = [("document", "ascending"), ("line", "ascending")]
+    actual = catalog.load_table(("ns", "items")).scan().to_arrow().sort_by(sort_keys)
+    assert actual.equals(pa.concat_tables([existing, concurrent_rows]).sort_by(sort_keys))

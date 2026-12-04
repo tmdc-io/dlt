@@ -1,7 +1,8 @@
 import os
-from typing import Dict, Any, List, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Tuple, Union, Iterator, Literal
 from pathlib import Path
 import warnings
+from itertools import chain
 
 from fsspec import AbstractFileSystem
 from packaging.version import Version
@@ -39,6 +40,17 @@ try:
     )
     import pyarrow as pa
     from pydantic import BaseModel, ConfigDict, Field
+    from pyiceberg.expressions import (
+        And,
+        BooleanExpression,
+        EqualTo,
+        GreaterThanOrEqual,
+        In,
+        LessThanOrEqual,
+        Or,
+    )
+    from pyiceberg.expressions.visitors import IN_PREDICATE_LIMIT
+    import pyarrow.compute as pc
 except ModuleNotFoundError:
     raise MissingDependencyException(
         "dlt pyiceberg helpers",
@@ -399,6 +411,70 @@ def merge_iceberg_table(
         )
 
 
+def _composite_scan_filter(data: pa.Table, join_cols: List[str]) -> BooleanExpression:
+    """Build a bounded filter for two or more keys that may match extra rows."""
+    # TODO: On the next PyIceberg or PyArrow upgrade, recheck composite-key filtering and joins.
+    # Check apache/iceberg-python#3508 before replacing this workaround with upstream upsert.
+    # The upstream path must preserve dlt's commit behavior.
+    predicates = []
+    for name in join_cols:
+        values = data[name].unique()
+        if values.null_count:
+            raise ValueError(f"Composite Iceberg merge key column {name!r} contains null values")
+        floating = pa.types.is_floating(values.type)
+        if floating and pc.any(pc.is_nan(values)).as_py():
+            raise ValueError("Cannot create expression literal from NaN.")
+        if len(values) > IN_PREDICATE_LIMIT:
+            bounds = pc.min_max(values).as_py()
+            predicate = And(
+                GreaterThanOrEqual(name, bounds["min"]), LessThanOrEqual(name, bounds["max"])
+            )
+        else:
+            predicate = In(name, values.to_pylist())
+            if floating and pc.any(pc.equal(values, 0)).as_py():
+                predicate = Or(predicate, EqualTo(name, 0.0))
+        predicates.append(predicate)
+    return And(predicates[0], predicates[1], *predicates[2:])
+
+
+def _join_key_rows(
+    data: pa.Table,
+    keys: pa.Table,
+    join_cols: List[str],
+    join_type: Literal["left semi", "left anti"],
+) -> pa.Table:
+    """Keep or exclude exact full-key matches, preserving input order."""
+    data_keys = data.select(join_cols)
+    match_keys = keys.select(join_cols).cast(data_keys.schema)
+    for i, field in enumerate(data_keys.schema):
+        if pa.types.is_floating(field.type):
+            zero = pa.scalar(0, type=field.type)
+            left_values = pc.if_else(pc.equal(data_keys[i], zero), zero, data_keys[i])
+            right_values = pc.if_else(pc.equal(match_keys[i], zero), zero, match_keys[i])
+            data_keys = data_keys.set_column(i, field, left_values)
+            match_keys = match_keys.set_column(i, field, right_values)
+    index_name = "__dlt_merge_row_index"
+    while index_name in join_cols:
+        index_name += "_"
+    indexed = data_keys.append_column(index_name, pa.array(range(len(data)), type=pa.int64()))
+    indices = indexed.join(match_keys, keys=join_cols, join_type=join_type)[index_name]
+    return data.take(indices.take(pc.sort_indices(indices)))
+
+
+def _scan_key_rows(
+    reader: pa.RecordBatchReader,
+    keys: pa.Table,
+    join_cols: List[str],
+    join_type: Literal["left semi", "left anti"],
+) -> Iterator[pa.RecordBatch]:
+    """Apply exact key filtering to each batch from the scan."""
+    with reader:
+        for batch in reader:
+            yield from _join_key_rows(
+                pa.Table.from_batches([batch]), keys, join_cols, join_type
+            ).to_batches()
+
+
 def _process_upsert_batch(
     batch_tbl: pa.Table,
     table: IcebergTable,
@@ -421,10 +497,18 @@ def _process_upsert_batch(
     from pyiceberg.io.pyarrow import expression_to_pyarrow
     from pyiceberg.expressions.visitors import bind
 
-    matched_predicate = upsert_util.create_match_filter(batch_tbl, join_cols)
-    matched_existing = table.scan(
-        row_filter=matched_predicate, case_sensitive=True
-    ).to_arrow()
+    composite = len(join_cols) > 1
+    if composite:
+        matched_predicate = _composite_scan_filter(batch_tbl, join_cols)
+        reader = table.scan(row_filter=matched_predicate).to_arrow_batch_reader()
+        matched_existing = pa.Table.from_batches(
+            _scan_key_rows(reader, batch_tbl, join_cols, "left semi"), schema=reader.schema
+        )
+    else:
+        matched_predicate = upsert_util.create_match_filter(batch_tbl, join_cols)
+        matched_existing = table.scan(
+            row_filter=matched_predicate, case_sensitive=True
+        ).to_arrow()
 
     rows_to_update: Optional[pa.Table] = None
     if strategy == "upsert":
@@ -432,7 +516,9 @@ def _process_upsert_batch(
         if len(candidate) > 0:
             rows_to_update = candidate
 
-    if len(matched_existing) > 0:
+    if composite and len(matched_existing) > 0:
+        rows_to_insert = _join_key_rows(batch_tbl, matched_existing, join_cols, "left anti")
+    elif len(matched_existing) > 0:
         expr_match = upsert_util.create_match_filter(matched_existing, join_cols)
         expr_bound = bind(table.schema(), expr_match, case_sensitive=True)
         expr_arrow = expression_to_pyarrow(expr_bound)
@@ -489,14 +575,26 @@ def _upsert_iceberg_table(
 
         # Txn 1: overwrite matched rows (never combined with append/add_files)
         if rows_to_update is not None:
-            overwrite_filter = upsert_util.create_match_filter(rows_to_update, join_cols)
+            overwrite_rows = rows_to_update
+            if len(join_cols) > 1:
+                overwrite_filter = _composite_scan_filter(rows_to_update, join_cols)
+                reader = table.scan(row_filter=overwrite_filter).to_arrow_batch_reader()
+                retained = _scan_key_rows(reader, rows_to_update, join_cols, "left anti")
+                replacement: Iterator[pa.RecordBatch] = chain(
+                    rows_to_update.cast(reader.schema).to_batches(), retained
+                )
+                if not sized:
+                    overwrite_rows = pa.Table.from_batches(replacement, schema=reader.schema)
+            else:
+                overwrite_filter = upsert_util.create_match_filter(rows_to_update, join_cols)
+                replacement = iter(rows_to_update.to_batches()) if sized else iter(())
             if sized:
                 write_sized_files(
-                    table, rows_to_update.to_batches(), "merge", upload_chunk_bytes, overwrite_filter
+                    table, replacement, "merge", upload_chunk_bytes, overwrite_filter
                 )
             else:
                 with table.transaction() as txn:
-                    txn.overwrite(rows_to_update, overwrite_filter=overwrite_filter)
+                    txn.overwrite(overwrite_rows, overwrite_filter=overwrite_filter)
             total_updated += len(rows_to_update)
 
         # Txn 2: insert new rows (separate transaction, safe for both partitioned and not)
