@@ -10,6 +10,8 @@ from pyiceberg.types import LongType, NestedField, StringType
 import pytest
 from pyiceberg.exceptions import CommitFailedException
 
+from dlt.common.destination.exceptions import DestinationTerminalException
+from dlt.common.libs import pyiceberg as pyiceberg_writer
 from dlt.common.libs.pyiceberg import merge_iceberg_table, write_iceberg_table
 from dlt.common.libs.pyiceberg import _composite_scan_filter
 
@@ -130,8 +132,10 @@ def test_composite_merge_conflict(
         },
     }
     incoming = existing.set_column(2, "payload", pa.array([1, 1]))
-    with pytest.raises(CommitFailedException):
+    monkeypatch.setattr(pyiceberg_writer, "sleep", lambda seconds: None)
+    with pytest.raises(DestinationTerminalException) as error:
         merge_iceberg_table(table, incoming.to_reader(), schema, "items")
+    assert isinstance(error.value.__cause__, CommitFailedException)
     sort_keys = [("document", "ascending"), ("line", "ascending")]
     actual = catalog.load_table(("ns", "items")).scan().to_arrow().sort_by(sort_keys)
     assert actual.equals(pa.concat_tables([existing, concurrent_rows]).sort_by(sort_keys))

@@ -8,7 +8,6 @@ from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from pyiceberg.exceptions import CommitStateUnknownException
 from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.io import pyarrow as iceberg_arrow
 from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
@@ -18,7 +17,11 @@ from pyiceberg.table.locations import load_location_provider
 from pyiceberg.typedef import Record
 from pyiceberg.utils.config import Config
 
-from dlt.common.libs.pyiceberg import _delete_files, ensure_iceberg_compatible_arrow_data
+from dlt.common.libs.pyiceberg import (
+    _delete_files,
+    _iceberg_write_transaction,
+    ensure_iceberg_compatible_arrow_data,
+)
 from dlt.common.schema.typing import TWriteDisposition
 
 
@@ -172,20 +175,19 @@ def write_sized_files(
                         finish(open_files.pop(partition))
         while open_files:
             finish(open_files.popitem()[1])
-        with table.transaction() as txn:
-            if overwrite_filter is not None:
-                txn.delete(delete_filter=overwrite_filter)
-            elif disposition == "replace" and table.current_snapshot():
-                txn.delete(delete_filter=AlwaysTrue())
-            if files:
-                with txn._append_snapshot_producer({}) as append:
-                    for data_file in files:
-                        append.append_data_file(data_file)
-    except CommitStateUnknownException:
-        raise  # The catalog may already reference the uploaded files.
     except Exception:
         _delete_files(table.io, uploaded)
         raise
     finally:
         for current in open_files.values():
             current.close()
+
+    with _iceberg_write_transaction(table, uploaded) as txn:
+        if overwrite_filter is not None:
+            txn.delete(delete_filter=overwrite_filter)
+        elif disposition == "replace" and table.current_snapshot():
+            txn.delete(delete_filter=AlwaysTrue())
+        if files:
+            with txn._append_snapshot_producer({}) as append:
+                for data_file in files:
+                    append.append_data_file(data_file)

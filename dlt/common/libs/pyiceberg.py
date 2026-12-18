@@ -1,8 +1,10 @@
 import os
-from typing import Dict, Any, List, Optional, Tuple, Union, Iterator, Literal
+from typing import Dict, Any, List, Optional, Tuple, Union, Iterator, Literal, Sequence
 from pathlib import Path
 import warnings
+from contextlib import contextmanager
 from itertools import chain
+from time import sleep
 
 from fsspec import AbstractFileSystem
 from packaging.version import Version
@@ -10,7 +12,7 @@ from packaging.version import Version
 from dlt import version
 from dlt.common import logger
 from dlt.common.time import precise_time
-from dlt.common.destination.exceptions import DestinationUndefinedEntity
+from dlt.common.destination.exceptions import DestinationUndefinedEntity, DestinationTerminalException
 from dlt.common.libs.pyarrow import cast_arrow_schema_types
 from dlt.common.libs.utils import load_open_tables
 from dlt.common.pipeline import SupportsPipeline
@@ -31,7 +33,7 @@ from dlt.destinations.impl.filesystem.filesystem import FilesystemClient
 
 try:
     import pyiceberg
-    from pyiceberg.table import Table as IcebergTable, TableProperties
+    from pyiceberg.table import Table as IcebergTable, TableProperties, Transaction
     from pyiceberg.catalog import Catalog as IcebergCatalog
     from pyiceberg.exceptions import NoSuchTableError
     from pyiceberg.partitioning import (
@@ -197,13 +199,77 @@ def _upload_parquet_to_remote(
     return remote_paths
 
 
-def _delete_files(table_io: Any, paths: List[str]) -> None:
-    """Best-effort delete of pre-written remote files on commit failure."""
+def _delete_files(table_io: Any, paths: Sequence[str]) -> None:
+    """Best-effort delete of uploaded files before a catalog commit is attempted."""
     for path in paths:
         try:
             table_io.delete(path)
         except Exception as e:
             logger.warning(f"pyiceberg: failed to delete orphan file {path}: {e}")
+
+
+@contextmanager
+def _iceberg_write_transaction(
+    table: IcebergTable, uploaded_files: Sequence[str] = ()
+) -> Iterator[Transaction]:
+    """Check the attempted snapshot after a commit error and preserve its data files."""
+    try:
+        txn = table.transaction()
+        base_snapshot_id = table.metadata.current_snapshot_id
+        yield txn
+        attempted_snapshot_id = txn.table_metadata.current_snapshot_id
+    except Exception:
+        _delete_files(table.io, uploaded_files)
+        raise
+
+    try:
+        txn.commit_transaction()
+    except Exception as commit_error:
+        table_name = ".".join(table.name())
+        initial_error = type(commit_error).__name__
+        if attempted_snapshot_id is not None and attempted_snapshot_id != base_snapshot_id:
+            check_delays = (0, 1, 2)
+            for attempt, delay in enumerate(check_delays, start=1):
+                if delay:
+                    sleep(delay)
+                try:
+                    table.refresh()
+                    if table.snapshot_by_id(attempted_snapshot_id) is None:
+                        continue
+
+                    current_snapshot_id = table.metadata.current_snapshot_id
+                    if current_snapshot_id != attempted_snapshot_id:
+                        # Another writer may have advanced the table after this commit.
+                        snapshot_parents = {
+                            s.snapshot_id: s.parent_snapshot_id for s in table.snapshots()
+                        }
+                        while (
+                            current_snapshot_id is not None
+                            and current_snapshot_id != attempted_snapshot_id
+                        ):
+                            current_snapshot_id = snapshot_parents.get(current_snapshot_id)
+                    confirmed = current_snapshot_id == attempted_snapshot_id
+                except Exception as check_error:
+                    logger.debug(
+                        "Iceberg commit confirmation check failed | "
+                        f"table={table_name} snapshot_id={attempted_snapshot_id} "
+                        f"check={attempt}/{len(check_delays)} check_error={type(check_error).__name__}"
+                    )
+                    continue
+
+                if confirmed:
+                    logger.warning(
+                        "Iceberg commit confirmed by catalog refresh | "
+                        f"table={table_name} snapshot_id={attempted_snapshot_id} "
+                        f"initial_error={initial_error}"
+                    )
+                    return
+
+        snapshot_id = attempted_snapshot_id if attempted_snapshot_id is not None else "unavailable"
+        raise DestinationTerminalException(
+            "Iceberg commit status unknown. Parquet files preserved | "
+            f"table={table_name} snapshot_id={snapshot_id} initial_error={initial_error}"
+        ) from commit_error
 
 
 def write_iceberg_table(
@@ -229,10 +295,13 @@ def write_iceberg_table(
         _, upload_chunk_bytes = get_iceberg_config_tuning()
         _write_iceberg_table_streamed(table, data, write_disposition, upload_chunk_bytes)
     else:
-        if write_disposition == "append":
-            table.append(ensure_iceberg_compatible_arrow_data(data))
-        elif write_disposition == "replace":
-            table.overwrite(ensure_iceberg_compatible_arrow_data(data))
+        if write_disposition in ("append", "replace"):
+            compatible_data = ensure_iceberg_compatible_arrow_data(data)
+            with _iceberg_write_transaction(table) as txn:
+                if write_disposition == "append":
+                    txn.append(compatible_data)
+                else:
+                    txn.overwrite(compatible_data)
         logger.debug(
             f"pyiceberg: {write_disposition} arrow with {data.num_rows} rows to table"
             f" {table.name()} at location {table.location()} took"
@@ -290,7 +359,7 @@ def _write_streamed_partitioned(
     total_rows = 0
     batch_count = 0
 
-    with table.transaction() as txn:
+    with _iceberg_write_transaction(table) as txn:
         if write_disposition == "replace" and table.current_snapshot():
             txn.delete(delete_filter=AlwaysTrue())
 
@@ -356,15 +425,14 @@ def _write_streamed_unpartitioned_atomic(
                     f"pyiceberg: streamed {batch_count} batches, {total_rows} rows so far"
                 )
 
-        # Atomic commit: all files registered in ONE snapshot
-        with table.transaction() as txn:
-            if write_disposition == "replace" and table.current_snapshot():
-                txn.delete(delete_filter=AlwaysTrue())
-            txn.add_files(accumulated_files, check_duplicate_files=False)
-
     except Exception:
         _delete_files(table.io, accumulated_files)
         raise
+
+    with _iceberg_write_transaction(table, accumulated_files) as txn:
+        if write_disposition == "replace" and table.current_snapshot():
+            txn.delete(delete_filter=AlwaysTrue())
+        txn.add_files(accumulated_files, check_duplicate_files=False)
 
     return total_rows, batch_count, len(accumulated_files)
 
@@ -593,7 +661,7 @@ def _upsert_iceberg_table(
                     table, replacement, "merge", upload_chunk_bytes, overwrite_filter
                 )
             else:
-                with table.transaction() as txn:
+                with _iceberg_write_transaction(table) as txn:
                     txn.overwrite(overwrite_rows, overwrite_filter=overwrite_filter)
             total_updated += len(rows_to_update)
 
@@ -603,7 +671,7 @@ def _upsert_iceberg_table(
             if sized:
                 write_sized_files(table, rows_to_insert.to_batches(), "append", upload_chunk_bytes)
             elif is_partitioned:
-                with table.transaction() as txn:
+                with _iceberg_write_transaction(table) as txn:
                     txn.append(rows_to_insert)
             else:
                 remote_paths = _upload_parquet_to_remote(
@@ -615,12 +683,8 @@ def _upsert_iceberg_table(
                     upload_chunk_bytes=upload_chunk_bytes,
                 )
                 if remote_paths:
-                    try:
-                        with table.transaction() as txn:
-                            txn.add_files(remote_paths, check_duplicate_files=False)
-                    except Exception:
-                        _delete_files(table.io, remote_paths)
-                        raise
+                    with _iceberg_write_transaction(table, remote_paths) as txn:
+                        txn.add_files(remote_paths, check_duplicate_files=False)
 
         del batch_tbl
         if batch_count % _GC_INTERVAL_BATCHES == 0:

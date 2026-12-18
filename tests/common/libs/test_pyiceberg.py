@@ -5,11 +5,22 @@ import pytest
 from unittest import mock
 
 from dlt.common.configuration.exceptions import ConfigFieldMissingException
+from dlt.common.destination.exceptions import DestinationTerminalException
 from dlt.common.typing import ConfigValue
 
 # Skip entire module if SQLAlchemy 2.0 is not installed (required by pyiceberg)
 sqlalchemy = pytest.importorskip("sqlalchemy", minversion="2.0")
 
+import pyarrow as pa
+from pyiceberg.catalog import load_catalog
+from pyiceberg.exceptions import CommitFailedException, CommitStateUnknownException
+from pyiceberg.partitioning import PartitionField, PartitionSpec
+from pyiceberg.schema import Schema
+from pyiceberg.table.update import AddSnapshotUpdate
+from pyiceberg.transforms import IdentityTransform
+from pyiceberg.types import LongType, NestedField
+
+from dlt.common.libs import pyiceberg as pyiceberg_writer
 from dlt.common.libs.pyiceberg import (
     get_catalog,
 )
@@ -467,3 +478,111 @@ def test_catalog_from_yaml_parametrized(catalog_config, tmp_path, monkeypatch):
     namespaces = catalog.list_namespaces()
     namespace_list = [ns[0] if isinstance(ns, tuple) else ns for ns in namespaces]
     assert test_namespace in namespace_list
+
+
+@pytest.mark.parametrize(
+    "landed, error_type",
+    [(True, CommitStateUnknownException), (True, CommitFailedException), (False, TimeoutError)],
+)
+def test_streamed_iceberg_unknown_commit_keeps_parquet(tmp_path, monkeypatch, landed, error_type):
+    catalog = load_catalog(
+        "local", type="sql", uri="sqlite:///:memory:", warehouse=tmp_path.as_uri()
+    )
+    catalog.create_namespace("ns")
+    data = pa.table({"id": [1, 2]})
+    table = catalog.create_table(("ns", "items"), schema=data.schema)
+    commit = catalog.commit_table
+    refresh = table.refresh
+    commit_attempts = 0
+    delays = []
+
+    def lose_reply(*args, **kwargs):
+        nonlocal commit_attempts
+        commit_attempts += 1
+        if landed:
+            commit(*args, **kwargs)
+        raise error_type("injected commit error")
+
+    def refresh_after_delay():
+        if not delays:
+            raise TimeoutError("injected refresh timeout")
+        return refresh()
+
+    monkeypatch.setattr(catalog, "commit_table", lose_reply)
+    monkeypatch.setattr(table, "refresh", refresh_after_delay)
+    monkeypatch.setattr(pyiceberg_writer, "sleep", delays.append)
+
+    if landed:
+        pyiceberg_writer.write_iceberg_table(table, data.to_reader(), "append")
+    else:
+        with pytest.raises(DestinationTerminalException, match="Parquet files preserved"):
+            pyiceberg_writer.write_iceberg_table(table, data.to_reader(), "append")
+
+    assert commit_attempts == 1
+    assert delays == ([1] if landed else [1, 2])
+    assert len(list(tmp_path.rglob("batch-*.parquet"))) == 1
+    committed_table = catalog.load_table(("ns", "items"))
+    if landed:
+        assert len(committed_table.snapshots()) == 1
+        assert committed_table.scan().to_arrow().equals(data)
+    else:
+        assert committed_table.current_snapshot() is None
+
+@pytest.mark.parametrize("partitioned", [False, True])
+@pytest.mark.parametrize("route", ["streamed", "in-memory", "rolling"])
+@pytest.mark.parametrize("disposition", ["append", "replace", "merge", "insert-only"])
+def test_iceberg_recovers_lost_commit_reply(tmp_path, monkeypatch, partitioned, route, disposition):
+    catalog = load_catalog(
+        "local", type="sql", uri="sqlite:///:memory:", warehouse=tmp_path.as_uri()
+    )
+    catalog.create_namespace("ns")
+    schema = Schema(
+        NestedField(1, "id", LongType()),
+        NestedField(2, "region", LongType()),
+        NestedField(3, "value", LongType()),
+    )
+    partition_spec = PartitionSpec(
+        PartitionField(source_id=2, field_id=1000, transform=IdentityTransform(), name="region")
+    ) if partitioned else PartitionSpec()
+    table = catalog.create_table(
+        ("ns", "items"), schema=schema, partition_spec=partition_spec,
+        properties={"write.target-file-size-bytes": "262144"} if route == "rolling" else {},
+    )
+    table.append(pa.table({"id": [1, 99], "region": [10, 20], "value": [0, 0]}))
+    incoming = pa.table({"id": [1, 2], "region": [10, 20], "value": [5, 6]})
+    data = incoming if route == "in-memory" else incoming.to_reader()
+    commit = catalog.commit_table
+    data_commits = []
+
+    def commit_then_lose_reply(table, requirements, updates):
+        response = commit(table, requirements, updates)
+        if any(isinstance(update, AddSnapshotUpdate) for update in updates):
+            data_commits.append(response.metadata.current_snapshot_id)
+            raise TimeoutError("injected lost reply after commit")
+        return response
+
+    monkeypatch.setattr(catalog, "commit_table", commit_then_lose_reply)
+    monkeypatch.setattr(pyiceberg_writer, "sleep", lambda seconds: None)
+
+    if disposition in ("merge", "insert-only"):
+        pyiceberg_writer.merge_iceberg_table(
+            table,
+            data,
+            {
+                "x-merge-strategy": "upsert" if disposition == "merge" else "insert-only",
+                "columns": {"id": {"name": "id", "data_type": "bigint", "primary_key": True}},
+            },
+            "items",
+        )
+    else:
+        pyiceberg_writer.write_iceberg_table(table, data, disposition)
+
+    written = catalog.load_table(("ns", "items")).scan().to_arrow()
+    actual = sorted(zip(written["id"].to_pylist(), written["value"].to_pylist()))
+    assert actual == {
+        "append": [(1, 0), (1, 5), (2, 6), (99, 0)],
+        "replace": [(1, 5), (2, 6)],
+        "merge": [(1, 5), (2, 6), (99, 0)],
+        "insert-only": [(1, 0), (2, 6), (99, 0)],
+    }[disposition]
+    assert len(data_commits) == (2 if disposition == "merge" else 1)
