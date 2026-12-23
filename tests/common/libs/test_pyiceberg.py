@@ -481,10 +481,18 @@ def test_catalog_from_yaml_parametrized(catalog_config, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "landed, error_type",
-    [(True, CommitStateUnknownException), (True, CommitFailedException), (False, TimeoutError)],
+    "landed, error_type, refresh_failures, confirmed",
+    [
+        (True, CommitStateUnknownException, 1, True),
+        (True, CommitFailedException, 1, True),
+        (False, TimeoutError, 1, False),
+        (True, CommitStateUnknownException, 3, True),
+        (True, CommitStateUnknownException, 4, False),
+    ],
 )
-def test_streamed_iceberg_unknown_commit_keeps_parquet(tmp_path, monkeypatch, landed, error_type):
+def test_streamed_iceberg_unknown_commit_keeps_parquet(
+    tmp_path, monkeypatch, landed, error_type, refresh_failures, confirmed
+):
     catalog = load_catalog(
         "local", type="sql", uri="sqlite:///:memory:", warehouse=tmp_path.as_uri()
     )
@@ -503,23 +511,23 @@ def test_streamed_iceberg_unknown_commit_keeps_parquet(tmp_path, monkeypatch, la
             commit(*args, **kwargs)
         raise error_type("injected commit error")
 
-    def refresh_after_delay():
-        if not delays:
+    def refresh_after_failures():
+        if len(delays) < refresh_failures:
             raise TimeoutError("injected refresh timeout")
         return refresh()
 
     monkeypatch.setattr(catalog, "commit_table", lose_reply)
-    monkeypatch.setattr(table, "refresh", refresh_after_delay)
+    monkeypatch.setattr(table, "refresh", refresh_after_failures)
     monkeypatch.setattr(pyiceberg_writer, "sleep", delays.append)
 
-    if landed:
+    if confirmed:
         pyiceberg_writer.write_iceberg_table(table, data.to_reader(), "append")
     else:
         with pytest.raises(DestinationTerminalException, match="Parquet files preserved"):
             pyiceberg_writer.write_iceberg_table(table, data.to_reader(), "append")
 
     assert commit_attempts == 1
-    assert delays == ([1] if landed else [1, 2])
+    assert delays == ([1, 2, 4][:refresh_failures] if confirmed else [1, 2, 4])
     assert len(list(tmp_path.rglob("batch-*.parquet"))) == 1
     committed_table = catalog.load_table(("ns", "items"))
     if landed:

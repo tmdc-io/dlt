@@ -217,6 +217,7 @@ def _iceberg_write_transaction(
         txn = table.transaction()
         base_snapshot_id = table.metadata.current_snapshot_id
         yield txn
+        # Confirming the final staged snapshot confirms the entire atomic transaction.
         attempted_snapshot_id = txn.table_metadata.current_snapshot_id
     except Exception:
         _delete_files(table.io, uploaded_files)
@@ -228,7 +229,7 @@ def _iceberg_write_transaction(
         table_name = ".".join(table.name())
         initial_error = type(commit_error).__name__
         if attempted_snapshot_id is not None and attempted_snapshot_id != base_snapshot_id:
-            check_delays = (0, 1, 2)
+            check_delays = (0, 1, 2, 4)
             for attempt, delay in enumerate(check_delays, start=1):
                 if delay:
                     sleep(delay)
